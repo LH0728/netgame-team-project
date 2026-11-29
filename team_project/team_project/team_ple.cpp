@@ -2315,7 +2315,7 @@ void runClientTick() {
     ++clientTick;
 }
 
-static void applyGuestShipInput(const Protocol::PlayerInput& input) {
+static void updateGuestShipMovement(const Protocol::PlayerInput& input) {
     const auto pressed = [&input](Protocol::InputBits button) {
         return (input.buttons & static_cast<std::uint16_t>(button)) != 0;
     };
@@ -2327,10 +2327,12 @@ static void applyGuestShipInput(const Protocol::PlayerInput& input) {
     glm::vec3 position{ hostGuestShip.position.x, hostGuestShip.position.y, hostGuestShip.position.z };
     updateMovement(position, input.yaw, input.pitch, forward, strafe, pressed(Protocol::InputBits::Boost));
     hostGuestShip.position = { position.x, position.y, position.z };
+}
 
-    if (pressed(Protocol::InputBits::Fire)) {
-        spawnMissile(guestMissileLauncher, position, shipForward(input.yaw, input.pitch));
-    }
+static void fireGuestMissile(const Protocol::PlayerInput& input) {
+    if ((input.buttons & static_cast<std::uint16_t>(Protocol::InputBits::Fire)) == 0) return;
+    const glm::vec3 position{ hostGuestShip.position.x, hostGuestShip.position.y, hostGuestShip.position.z };
+    spawnMissile(guestMissileLauncher, position, shipForward(input.yaw, input.pitch));
 }
 
 // 입력의 플레이어 ID는 전송 모듈이 소켓의 승인된 세션에서 확인해 넘긴다.
@@ -2351,16 +2353,18 @@ void runHostTick(std::uint32_t inputPlayerId = 0, const Protocol::PlayerInput& g
 
     ++worldTick;
     globalTime = static_cast<float>(worldTick) * 0.5f;
-    if (isLeftButtonDown) fireMissile();
     if (isRotating) rotateTime += planetTimeStep;
     if (isOrbiting) orbitTime += planetTimeStep;
 
+    const bool hasGuestInput = guestId != 0 && inputPlayerId == guestId &&
+        Protocol::isValidPlayerInput(guestInput);
     const int forwardInput = keyState['w'] - keyState['s'];
     const int strafeInput = keyState['d'] - keyState['a'];
     updateMovement(shipPos, shipAngle, shipPitch, forwardInput, strafeInput, keyState['r']);
-    if (guestId != 0 && inputPlayerId == guestId && Protocol::isValidPlayerInput(guestInput)) {
-        applyGuestShipInput(guestInput);
-    }
+    if (hasGuestInput) updateGuestShipMovement(guestInput);
+
+    if (isLeftButtonDown) fireMissile();
+    if (hasGuestInput) fireGuestMissile(guestInput);
     updateGameLogic();
 
     // 한 틱은 16ms다. 남은 시간을 이월해 시뮬레이션 1초당 20회 발행한다.
