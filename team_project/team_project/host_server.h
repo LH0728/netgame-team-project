@@ -13,5 +13,7 @@ std::uint32_t readHostPlayerInput(Protocol::PlayerInput& input);
 bool hostNeedsWorldInit(std::uint32_t playerId);
 // 빈 본문은 초기화 본문 생성 실패로 처리한다.
 void queueHostWorldInit(std::uint32_t playerId, const std::vector<char>& body);
+// 이 참가자를 포함한 스냅샷을 발행한 직후 호출한다.
+void queueHostSnapshot(std::uint32_t playerId);
 // eventId는 수신 연결별로 부여한다. 호출자는 판정 결과와 발생 틱을 넘긴다.
 void publishEvent(const Protocol::CombatEvent& event);

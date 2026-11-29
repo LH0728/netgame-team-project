@@ -1989,11 +1989,12 @@ struct PublishedWorldSnapshot {
 
 static std::shared_ptr<const PublishedWorldSnapshot> latestSnapshot;
 
-void publishSnapshot() {
+bool publishSnapshot() {
     auto next = std::make_shared<PublishedWorldSnapshot>();
-    if (!encodeSnapshotBody(captureWorldSnapshot(), next->body)) return;
+    if (!encodeSnapshotBody(captureWorldSnapshot(), next->body)) return false;
     next->id = latestSnapshot && latestSnapshot->id != UINT32_MAX ? latestSnapshot->id + 1 : 1;
     latestSnapshot = next;
+    return true;
 }
 
 bool SnapshotSender::takeFrame(std::uint32_t sequence, std::vector<char>& frame) {
@@ -2373,7 +2374,9 @@ void runHostTick(std::uint32_t inputPlayerId = 0, const Protocol::PlayerInput& g
     elapsedSnapshotMs += worldTickMs;
     if (elapsedSnapshotMs >= snapshotIntervalMs) {
         elapsedSnapshotMs -= snapshotIntervalMs;
-        publishSnapshot();
+        if (publishSnapshot() && guestId != 0) {
+            queueHostSnapshot(guestId);
+        }
     }
 }
 

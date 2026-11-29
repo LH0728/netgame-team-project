@@ -13,6 +13,9 @@
 #include <conio.h>
 #include "../team_project/netframe.h"
 #include "../team_project/host_server.h"
+#ifdef NETGAME_EMBEDDED_SERVER
+#include "../team_project/snapshot_sender.h"
+#endif
 
 namespace {
     constexpr unsigned short kServerPort = Protocol::PORT;
@@ -38,6 +41,9 @@ namespace {
         bool matchStartQueued = false;
         bool sendFailed = false;
         std::chrono::steady_clock::time_point connectedAt = std::chrono::steady_clock::now();
+#ifdef NETGAME_EMBEDDED_SERVER
+        SnapshotSender snapshotSender;
+#endif
     };
 
     struct ServerResources {
@@ -428,6 +434,21 @@ void queueHostWorldInit(std::uint32_t playerId, const std::vector<char>& body) {
             offset += count;
         }
         client.initialWorldQueued = true;
+        return;
+    }
+}
+
+void queueHostSnapshot(std::uint32_t playerId) {
+    for (auto& client : hostServer.clients) {
+        if (client.playerId != playerId || !client.matchStartQueued || client.sendFailed ||
+            client.sendState.sendQueue.size() >= kMaxQueuedFrames ||
+            hasQueuedFrame(client, Protocol::MessageType::MATCH_START) ||
+            hasQueuedFrame(client, Protocol::MessageType::WORLD_SNAPSHOT)) continue;
+
+        std::vector<char> frame;
+        if (!client.snapshotSender.takeFrame(client.nextSendSequence, frame)) return;
+        client.sendState.sendQueue.push_back(std::move(frame));
+        if (++client.nextSendSequence == 0) client.nextSendSequence = 1;
         return;
     }
 }
