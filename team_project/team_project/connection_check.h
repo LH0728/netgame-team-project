@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <cstring>
 #include "netframe.h"
 #pragma comment(lib, "Ws2_32.lib")
 
@@ -19,6 +20,9 @@ class ConnectionCheck {
     bool started_ = false;
     std::uint32_t playerId_ = 0;
     std::uint32_t sessionId_ = 0;
+    bool matchStarted_ = false;
+    std::uint32_t nextSendSequence_ = 2;
+    SendState sendState_;
 public:
     ConnectionCheck() = default;
     ConnectionCheck(const ConnectionCheck&) = delete;
@@ -27,11 +31,31 @@ public:
 
     std::uint32_t playerId() const { return playerId_; }
     std::uint32_t sessionId() const { return sessionId_; }
+    bool matchStarted() const { return matchStarted_; }
+    bool startMatch() {
+        if (sessionId_ == 0 || matchStarted_ || !sendState_.sendQueue.empty()) return false;
+        matchStarted_ = true;
+        return true;
+    }
+    bool sendReady(std::uint32_t initializationId) {
+        if (sessionId_ == 0 || initializationId != sessionId_ || nextSendSequence_ != 2) return false;
+        std::vector<char> body(4), frame;
+        const auto id = htonl(initializationId);
+        std::memcpy(body.data(), &id, 4);
+        if (!encodeFrame(Protocol::MessageType::CLIENT_READY, nextSendSequence_, body, frame)) return false;
+        sendState_.sendQueue.push_back(std::move(frame));
+        ++nextSendSequence_;
+        return true;
+    }
 
     // 게임 타이머에서 호출합니다. 논블로킹 소켓이므로 수신을 기다리며 멈추지 않습니다.
     bool receiveFrames(std::vector<DecodedFrame>& frames) {
         frames.clear();
         if (socket_ == INVALID_SOCKET) return false;
+        if (!flushSendQueue(socket_, sendState_)) {
+            closeConnection();
+            return false;
+        }
         char bytes[16384];
         const int count = recv(socket_, bytes, sizeof(bytes), 0);
         if (count == SOCKET_ERROR) {
@@ -53,7 +77,7 @@ public:
 
     void disconnect() { closeConnection(); }
 
-    bool connectTo(const char* ip, unsigned short port) {
+    bool connectToHost(const char* ip, unsigned short port) {
         closeConnection();
         WSADATA data{};
         const int result = WSAStartup(MAKEWORD(2, 2), &data);
@@ -182,6 +206,9 @@ private:
         started_ = false;
         playerId_ = 0;
         sessionId_ = 0;
+        matchStarted_ = false;
+        nextSendSequence_ = 2;
+        sendState_ = {};
     }
 
     bool failed(const char* step, int error) {
