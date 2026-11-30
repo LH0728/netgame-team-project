@@ -1152,6 +1152,10 @@ void Motion(int x, int y) {
     }
 }
 void drawScene() {
+    // 아래에 정의된 연결 정보와 서버 스냅샷을 읽어 화면에 반영한다.
+    extern ConnectionCheck connection;
+    extern std::vector<Protocol::PlayerState> snapshotPlayers;
+
     glClearColor(0.02f, 0.02f, 0.05f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glUseProgram(shaderProgramID);
@@ -1401,16 +1405,36 @@ void drawScene() {
         }
     }
 
-    // ================== [수정됨] 우주선 그리기 (그럴듯한 모양) ==================
+    // 서버 상태가 반영된 내 기체와 원격 기체를 표시 목록에 넣는다.
+    const bool isClient = connection.sessionId() != 0;
+    const auto localPlayerId = isClient ? connection.playerId() : Protocol::HOST_PLAYER_ID;
+    std::vector<Protocol::PlayerState> renderPlayers;
+    renderPlayers.reserve(2);
     if (cameraMode != 1) {
+        renderPlayers.push_back({ localPlayerId, { shipPos.x, shipPos.y, shipPos.z }, shipAngle, shipPitch });
+    }
+    if (isClient) {
+        for (const auto& player : snapshotPlayers) {
+            // 내 기체는 위에서 처리하므로 중복 표시하지 않는다.
+            if (player.playerId != 0 && player.playerId != localPlayerId) {
+                renderPlayers.push_back(player);
+            }
+        }
+    } else if (hostingNetworkGame && hostGuestShip.playerId != 0) {
+        renderPlayers.push_back(hostGuestShip);
+    }
+
+    // 1인칭에서도 상대 기체는 서버에서 받은 위치와 방향으로 그린다.
+    for (const auto& player : renderPlayers) {
         glBindTexture(GL_TEXTURE_2D, whiteTex); // [수정] 흰색 텍스처 사용
 
         // 1. 우주선 기본 변환 행렬 (위치, 회전 적용)
         glm::mat4 shipBaseModel = glm::mat4(1.0f);
-        shipBaseModel = glm::translate(shipBaseModel, shipPos);
-        shipBaseModel = glm::rotate(shipBaseModel, glm::radians(shipAngle), glm::vec3(0.0f, 1.0f, 0.0f));
+        shipBaseModel = glm::translate(shipBaseModel,
+            glm::vec3(player.position.x, player.position.y, player.position.z));
+        shipBaseModel = glm::rotate(shipBaseModel, glm::radians(player.yaw), glm::vec3(0.0f, 1.0f, 0.0f));
         // 위아래 회전 (Pitch) 적용
-        shipBaseModel = glm::rotate(shipBaseModel, glm::radians(-shipPitch), glm::vec3(1.0f, 0.0f, 0.0f));
+        shipBaseModel = glm::rotate(shipBaseModel, glm::radians(-player.pitch), glm::vec3(1.0f, 0.0f, 0.0f));
         shipBaseModel = glm::scale(shipBaseModel, glm::vec3(0.5f)); // 전체 크기 조절
 
         // --- 본체 (길쭉한 몸통) ---
