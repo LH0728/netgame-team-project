@@ -52,6 +52,7 @@ struct AsteroidData {
     float size;
     float initialSize;
     float rotationSpeed;
+    float rotationOffset = 0.0f;
     glm::vec3 rotationAxis;
     int health;
 };
@@ -1350,7 +1351,7 @@ void drawScene() {
     for (const auto& a : asteroids) {
         if (a.size <= 0.001f) continue;
         glm::mat4 aModel = glm::translate(glm::mat4(1.0f), a.position + a.velocity * globalTime);
-        aModel = glm::rotate(aModel, glm::radians(globalTime * a.rotationSpeed), a.rotationAxis);
+        aModel = glm::rotate(aModel, glm::radians(globalTime * a.rotationSpeed + a.rotationOffset), a.rotationAxis);
         aModel = glm::scale(aModel, glm::vec3(a.size));
         glUniformMatrix4fv(modelLoc, 1, GL_FALSE, glm::value_ptr(aModel));
 
@@ -2121,6 +2122,8 @@ bool decodeSnapshotBody(const std::vector<char>& body, WorldSnapshot& snapshot)
     return true;
 }
 
+#include "client_world_init.h"
+
 // Protocol.h의 공용 타입을 검증하며, 이미 사라진 대상도 위치만으로 효과를 재생합니다.
 bool isValidCombatEvent(const Protocol::CombatEvent& event)
 {
@@ -2208,6 +2211,11 @@ struct SnapshotReceiveState {
     std::vector<char> body;
     std::chrono::steady_clock::time_point startedAt{};
     EventReceiveState events;
+    enum class Phase { InitialWorld, AwaitStart, Playing };
+    Phase phase = Phase::InitialWorld;
+    std::uint32_t initializationId = 0;
+    std::uint32_t initialTick = 0;
+    std::chrono::steady_clock::time_point phaseStartedAt{};
 };
 
 bool receiveSnapshotChunk(const std::vector<char>& chunk, SnapshotReceiveState& state)
@@ -2250,6 +2258,38 @@ bool receiveSnapshotChunk(const std::vector<char>& chunk, SnapshotReceiveState& 
     return true;
 }
 
+// Initial-world chunks use the same offset and timeout rules as snapshots.
+static bool receiveInitialWorldChunk(const std::vector<char>& chunk, SnapshotReceiveState& state) {
+    if (chunk.size() <= Protocol::WORLD_INIT_CHUNK_HEADER_SIZE || chunk.size() > Protocol::MAX_BODY_SIZE) return false;
+    auto read = [&](std::size_t offset) {
+        std::uint32_t value;
+        std::memcpy(&value, chunk.data() + offset, 4);
+        return ntohl(value);
+    };
+    const auto id = read(0), total = read(4), offset = read(8);
+    const auto count = chunk.size() - Protocol::WORLD_INIT_CHUNK_HEADER_SIZE;
+    // Bound memory while accumulating untrusted initialization data.
+    constexpr std::uint32_t maxInitialBytes = 64u * 1024u * 1024u;
+    if (id != state.sessionId || total < Protocol::WORLD_INIT_HEADER_SIZE || total > maxInitialBytes ||
+        offset > total || count > total - offset || offset != state.body.size()) return false;
+    if (state.body.empty()) {
+        state.initializationId = id;
+        state.totalBytes = total;
+        state.startedAt = std::chrono::steady_clock::now();
+    }
+    if (id != state.initializationId || total != state.totalBytes) return false;
+    state.body.insert(state.body.end(), chunk.begin() + Protocol::WORLD_INIT_CHUNK_HEADER_SIZE, chunk.end());
+    if (state.body.size() != total) return true;
+    if (!applyInitialWorld(state.body) || !connection.sendReady(id)) return false;
+    state.initialTick = static_cast<std::uint32_t>(worldTick);
+    state.body.clear();
+    state.totalBytes = 0;
+    state.phase = SnapshotReceiveState::Phase::AwaitStart;
+    state.phaseStartedAt = std::chrono::steady_clock::now();
+    std::cout << "[Client] Initial world applied. Ready queued.\n";
+    return true;
+}
+
 void receiveServerSnapshots()
 {
     static SnapshotReceiveState state;
@@ -2260,6 +2300,7 @@ void receiveServerSnapshots()
     if (state.sessionId != connection.sessionId()) {
         state = {};
         state.sessionId = connection.sessionId();
+        state.phaseStartedAt = std::chrono::steady_clock::now();
     }
     auto fail = [&]() {
         std::cerr << u8"[클라이언트] 서버 메시지 수신 실패로 연결을 종료합니다." << std::endl;
@@ -2267,6 +2308,11 @@ void receiveServerSnapshots()
         state = {};
     };
     try {
+        if (state.phase != SnapshotReceiveState::Phase::Playing &&
+            checkTimeout(state.phaseStartedAt, std::chrono::milliseconds(Protocol::RECEIVE_TIMEOUT_MS))) {
+            fail();
+            return;
+        }
         if (!state.body.empty() &&
             std::chrono::steady_clock::now() - state.startedAt >=
                 std::chrono::milliseconds(Protocol::RECEIVE_TIMEOUT_MS)) {
@@ -2289,6 +2335,27 @@ void receiveServerSnapshots()
                 state = {};
                 return;
             }
+            if (state.phase == SnapshotReceiveState::Phase::InitialWorld) {
+                if (frame.header.type != Protocol::MessageType::WORLD_STATE_INIT ||
+                    !receiveInitialWorldChunk(frame.body, state)) { fail(); return; }
+                continue;
+            }
+            if (state.phase == SnapshotReceiveState::Phase::AwaitStart) {
+                if (frame.header.type != Protocol::MessageType::MATCH_START ||
+                    frame.body.size() != Protocol::MATCH_START_BODY_SIZE) { fail(); return; }
+                std::uint32_t id, tick;
+                std::memcpy(&id, frame.body.data(), 4);
+                std::memcpy(&tick, frame.body.data() + 4, 4);
+                id = ntohl(id); tick = ntohl(tick);
+                const auto delta = tick - state.initialTick;
+                if (id != state.initializationId || delta == 0 || delta >= 0x80000000u ||
+                    !connection.startMatch()) { fail(); return; }
+                state.phase = SnapshotReceiveState::Phase::Playing;
+                std::cout << "[Client] Match started at tick " << tick << std::endl;
+                continue;
+            }
+            if (frame.header.type != Protocol::MessageType::WORLD_SNAPSHOT &&
+                frame.header.type != Protocol::MessageType::COMBAT_EVENT) { fail(); return; }
             if (frame.header.type == Protocol::MessageType::WORLD_SNAPSHOT &&
                 !receiveSnapshotChunk(frame.body, state)) {
                 fail();
@@ -2311,8 +2378,8 @@ void receiveServerSnapshots()
 
 // 매 게임 틱마다 현재 키와 마우스 상태를 수집해 sendInput()에 넘긴다.
 void runClientTick() {
-    // 참가 승인을 받지 않았다면 대기 중인 입력과 업데이트 번호를 초기화한다.
-    if (connection.sessionId() == 0) {
+    // 초기 월드 적용과 MATCH_START 승인이 끝나기 전에는 입력을 만들지 않는다.
+    if (!connection.matchStarted()) {
         pendingInputBody.clear();
         clientInput = {};
         clientTick = 0;
@@ -2426,11 +2493,11 @@ int main(int argc, char** argv)
     const bool hostMode = argc == 2 && std::strcmp(argv[1], "--host") == 0;
     const bool joinMode = argc == 3 && std::strcmp(argv[1], "--join") == 0;
     if (hostMode || joinMode) {
-        if (joinMode && !connection.connectTo(argv[2], Protocol::PORT)) return 1;
+        if (joinMode && !connection.connectToHost(argv[2], Protocol::PORT)) return 1;
         argc = 1;
         argv[1] = nullptr;
     } else {
-        connection.connectTo("127.0.0.1", Protocol::PORT);
+        connection.connectToHost("127.0.0.1", Protocol::PORT);
     }
 
     glutInit(&argc, argv);
