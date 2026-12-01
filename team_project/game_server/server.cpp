@@ -457,7 +457,7 @@ void publishEvent(const Protocol::CombatEvent& event) {
     if (!Protocol::isValidCombatEventPayload(event)) return;
 
     for (auto& client : hostServer.clients) {
-        if (!client.joinValidated || client.sendFailed) continue;
+        if (!client.joinValidated || !client.matchStartQueued || client.sendFailed) continue;
         if (client.nextEventId == 0 || !enqueueFrame(client, Protocol::MessageType::COMBAT_EVENT,
             encodeCombatEventBody(event, client.nextEventId))) {
             // 이벤트를 덮어쓰거나 건너뛰면 참가자마다 연출 순서가 달라진다.

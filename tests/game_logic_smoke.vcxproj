@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{E7CFDAB1-8B0E-4B43-8F73-3AFBD2644BA7}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <UseDebugLibraries>true</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <GameRoot Condition="'$(GameRoot)' == ''">$(ProjectDir)..\team_project</GameRoot>
+    <OutDir>$(GameRoot)\bin\tests\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(GameRoot)\obj\tests\game_logic_smoke\$(Platform)\$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(GameRoot)\team_project;$(GameRoot);$(GameRoot)\external\glew\include;$(GameRoot)\external\freeglut\include;$(GameRoot)\external\glm;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NETGAME_EMBEDDED_SERVER;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalLibraryDirectories>$(GameRoot)\external\glew\lib\Release\x64;$(GameRoot)\external\freeglut\lib\x64\Debug;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>opengl32.lib;glu32.lib;glew32.lib;freeglutd.lib;Ws2_32.lib;Winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="game_logic_smoke.cpp" />
+    <ClCompile Include="$(GameRoot)\team_project\netframe.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CopyOpenGLRuntime" AfterTargets="Build">
+    <ItemGroup>
+      <OpenGLRuntime Include="$(GameRoot)\external\glew\bin\Release\x64\glew32.dll" />
+      <OpenGLRuntime Include="$(GameRoot)\external\freeglut\bin\x64\Debug\freeglutd.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(OpenGLRuntime)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="Test" DependsOnTargets="Build">
+    <Exec Command="&quot;$(TargetPath)&quot;" WorkingDirectory="$(TargetDir)" IgnoreStandardErrorWarningFormat="true" />
+  </Target>
+</Project>
