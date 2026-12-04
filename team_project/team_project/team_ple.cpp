@@ -2508,12 +2508,14 @@ void runHostTick(std::uint32_t inputPlayerId = 0, const Protocol::PlayerInput& g
 
     const bool hasGuestInput = guestId != 0 && inputPlayerId == guestId &&
         Protocol::isValidPlayerInput(guestInput);
-    const int forwardInput = keyState['w'] - keyState['s'];
-    const int strafeInput = keyState['d'] - keyState['a'];
-    updateMovement(shipPos, shipAngle, shipPitch, forwardInput, strafeInput, keyState['r']);
+    if (!isTyping) {
+        const int forwardInput = keyState['w'] - keyState['s'];
+        const int strafeInput = keyState['d'] - keyState['a'];
+        updateMovement(shipPos, shipAngle, shipPitch, forwardInput, strafeInput, keyState['r']);
+    }
     if (hasGuestInput) updateGuestShipMovement(guestInput);
 
-    if (isLeftButtonDown) fireMissile();
+    if (!isTyping && isLeftButtonDown) fireMissile();
     if (hasGuestInput) fireGuestMissile(guestInput);
     updateGameLogic();
 
@@ -2533,13 +2535,14 @@ void Timer(int value) {
     receiveServerSnapshots();
     runClientTick();
     if (connection.sessionId() == 0) {
-        Protocol::PlayerInput guestInput{};
-        const auto inputPlayerId = hostingNetworkGame ? readHostPlayerInput(guestInput) : 0u;
-        runHostTick(inputPlayerId, guestInput);
+        // 도착한 입력 해제와 연결 종료를 이번 틱의 월드 계산 전에 반영한다.
         if (hostingNetworkGame && !pollHostServer(static_cast<std::uint32_t>(worldTick + 1))) {
             glutLeaveMainLoop();
             return;
         }
+        Protocol::PlayerInput guestInput{};
+        const auto inputPlayerId = hostingNetworkGame ? readHostPlayerInput(guestInput) : 0u;
+        runHostTick(inputPlayerId, guestInput);
     }
     updateParticles();
     if (connection.matchStarted()) updateGuestVisuals();

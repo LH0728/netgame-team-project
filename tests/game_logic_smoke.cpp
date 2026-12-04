@@ -159,11 +159,33 @@ void testSharedCombatAndClear() {
     hostServer.clients.clear();
     std::cout << "PASS final planet destruction, one explosion, authoritative guest clear\n";
 }
+
+void testHostSearchInput() {
+    hostingNetworkGame = false;
+    const glm::vec3 start = shipPos;
+    keyState['w'] = keyState['r'] = true;
+    isTyping = true;
+    runHostTick();
+    require(shipPos == start, "held movement must pause while the host types");
+
+    isLeftButtonDown = true;
+    const auto projectileId = nextProjectileId;
+    runHostTick();
+    require(nextProjectileId == projectileId, "held fire must pause while the host types");
+    isLeftButtonDown = false;
+
+    isTyping = false;
+    runHostTick();
+    require(glm::distance(shipPos, start) > 1.49f, "host movement and boost must resume after search");
+    keyState['w'] = keyState['r'] = false;
+    std::cout << "PASS host search suppresses held movement and fire\n";
+}
 }
 
 int main() try {
     testNearestCollision();
     testSharedCombatAndClear();
+    testHostSearchInput();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';
