@@ -121,7 +121,6 @@ constexpr Protocol::PlayerState initialShipState{ 0, { 0.0f, 500.0f, 1500.0f }, 
 glm::vec3 shipPos(initialShipState.position.x, initialShipState.position.y, initialShipState.position.z);
 float shipAngle = initialShipState.yaw;
 float shipPitch = initialShipState.pitch;
-static Protocol::PlayerState hostGuestShip{}; // 호스트가 관리하는 원격 기체. ID 0은 빈 슬롯이다.
 bool keyState[256] = { false };
 
 // 마우스 제어
@@ -155,7 +154,12 @@ bool isGameCleared = false;
 
 constexpr std::uint64_t missileFireDelayTicks = 10;
 MissileLauncher hostMissileLauncher{Protocol::HOST_PLAYER_ID};
-static MissileLauncher guestMissileLauncher{};
+struct HostGuest {
+    Protocol::PlayerState ship;
+    MissileLauncher launcher;
+    std::size_t spawnSlot;
+};
+static std::vector<HostGuest> hostGuests;
 
 
 // --- 전역 변수 ---
@@ -1464,7 +1468,7 @@ void drawScene() {
     const bool isClient = connection.sessionId() != 0;
     const auto localPlayerId = isClient ? connection.playerId() : Protocol::HOST_PLAYER_ID;
     std::vector<Protocol::PlayerState> renderPlayers;
-    renderPlayers.reserve(2);
+    renderPlayers.reserve(isClient ? snapshotPlayers.size() : hostGuests.size() + 1);
     if (cameraMode != 1) {
         renderPlayers.push_back({ localPlayerId, { viewShipPos.x, viewShipPos.y, viewShipPos.z }, shipAngle, shipPitch });
     }
@@ -1481,8 +1485,8 @@ void drawScene() {
                 renderPlayers.push_back(displayed);
             }
         }
-    } else if (hostingNetworkGame && hostGuestShip.playerId != 0) {
-        renderPlayers.push_back(hostGuestShip);
+    } else if (hostingNetworkGame) {
+        for (const auto& guest : hostGuests) renderPlayers.push_back(guest.ship);
     }
 
     // 1인칭에서도 상대 기체는 서버에서 받은 위치와 방향으로 그린다.
@@ -1835,7 +1839,7 @@ WorldSnapshot captureWorldSnapshot() {
     world.sunExplosionTime = sunExplosionTimer * (worldTickSeconds / sunExplosionTimeStep);
 
     snapshot.players.push_back(captureLocalPlayerState(Protocol::HOST_PLAYER_ID));
-    if (hostGuestShip.playerId != 0) snapshot.players.push_back(hostGuestShip);
+    for (const auto& guest : hostGuests) snapshot.players.push_back(guest.ship);
     snapshot.projectiles = captureActiveProjectiles();
     snapshot.planets = capturePlanetStates();
     header.playerCount = static_cast<std::uint32_t>(snapshot.players.size());
@@ -2543,23 +2547,24 @@ void runClientTick() {
     ++clientTick;
 }
 
-static void updateGuestShipMovement(const Protocol::PlayerInput& input) {
+static void updateGuestShipMovement(Protocol::PlayerState& ship, const Protocol::PlayerInput& input) {
     const auto pressed = [&input](Protocol::InputBits button) {
         return (input.buttons & static_cast<std::uint16_t>(button)) != 0;
     };
     const int forward = pressed(Protocol::InputBits::Forward) - pressed(Protocol::InputBits::Backward);
     const int strafe = pressed(Protocol::InputBits::Right) - pressed(Protocol::InputBits::Left);
 
-    hostGuestShip.yaw = input.yaw;
-    hostGuestShip.pitch = input.pitch;
-    glm::vec3 position{ hostGuestShip.position.x, hostGuestShip.position.y, hostGuestShip.position.z };
+    ship.yaw = input.yaw;
+    ship.pitch = input.pitch;
+    glm::vec3 position{ ship.position.x, ship.position.y, ship.position.z };
     updateMovement(position, input.yaw, input.pitch, forward, strafe, pressed(Protocol::InputBits::Boost));
-    hostGuestShip.position = { position.x, position.y, position.z };
+    ship.position = { position.x, position.y, position.z };
 }
 
-static void fireGuestMissile(const Protocol::PlayerInput& input) {
+static void fireGuestMissile(HostGuest& guest, const Protocol::PlayerInput& input) {
     if ((input.buttons & static_cast<std::uint16_t>(Protocol::InputBits::Fire)) == 0) return;
-    const glm::vec3 position{ hostGuestShip.position.x, hostGuestShip.position.y, hostGuestShip.position.z };
+    const auto& origin = guest.ship.position;
+    const glm::vec3 position{ origin.x, origin.y, origin.z };
     const auto shipDir = shipForward(input.yaw, input.pitch);
     glm::vec3 aimDirection = shipDir;
     if ((input.buttons & static_cast<std::uint16_t>(Protocol::InputBits::ChaseAim)) != 0) {
@@ -2568,41 +2573,67 @@ static void fireGuestMissile(const Protocol::PlayerInput& input) {
         const auto ray = glm::normalize(chaseCameraTargetOffset(shipDir) - cameraOffset);
         aimDirection = cameraOffset + ray * 5000.0f;
     }
-    spawnMissile(guestMissileLauncher, position, aimDirection);
+    spawnMissile(guest.launcher, position, aimDirection);
 }
 
-// 입력의 플레이어 ID는 전송 모듈이 소켓의 승인된 세션에서 확인해 넘긴다.
-void runHostTick(std::uint32_t inputPlayerId = 0, const Protocol::PlayerInput& guestInput = {}) {
-    const auto guestId = hostingNetworkGame ? joinedHostPlayerId() : 0u;
-    if (guestId != hostGuestShip.playerId) {
-        hostGuestShip = initialShipState;
-        hostGuestShip.playerId = guestId;
-        guestMissileLauncher = MissileLauncher{guestId};
+static void syncHostGuests(const std::vector<HostParticipant>& participants) {
+    hostGuests.erase(std::remove_if(hostGuests.begin(), hostGuests.end(), [&](const HostGuest& guest) {
+        return std::none_of(participants.begin(), participants.end(), [&](const HostParticipant& participant) {
+            return participant.playerId == guest.ship.playerId;
+        });
+    }), hostGuests.end());
+
+    for (const auto& participant : participants) {
+        if (std::any_of(hostGuests.begin(), hostGuests.end(), [&](const HostGuest& guest) {
+            return guest.ship.playerId == participant.playerId;
+        })) continue;
+
+        // Give each guest a separate starting position and reuse slots after a departure.
+        std::size_t slot = 0;
+        while (std::any_of(hostGuests.begin(), hostGuests.end(), [slot](const HostGuest& guest) {
+            return guest.spawnSlot == slot;
+        })) ++slot;
+        auto ship = initialShipState;
+        ship.playerId = participant.playerId;
+        ship.position.x += 8.0f * static_cast<float>(slot + 1);
+        hostGuests.push_back({ship, MissileLauncher{participant.playerId}, slot});
     }
 
-    // 기존 월드를 먼저 보내고, 이번 틱의 전투 이벤트는 그 뒤에 큐에 넣는다.
-    if (guestId != 0 && hostNeedsWorldInit(guestId)) {
-        std::vector<char> body;
-        if (!encodeWorldInitBody(captureWorldSnapshot(), body)) body.clear();
-        queueHostWorldInit(guestId, body);
+    std::vector<std::uint32_t> newGuests;
+    for (const auto& guest : hostGuests) {
+        if (hostNeedsWorldInit(guest.ship.playerId)) newGuests.push_back(guest.ship.playerId);
     }
+    if (newGuests.empty()) return;
+
+    // Initialize all newcomers against the same world, before this tick's combat events.
+    std::vector<char> body;
+    if (!encodeWorldInitBody(captureWorldSnapshot(), body)) body.clear();
+    for (const auto playerId : newGuests) queueHostWorldInit(playerId, body);
+}
+
+void runHostTick() {
+    const auto participants = hostingNetworkGame ? readHostParticipants() : std::vector<HostParticipant>{};
+    syncHostGuests(participants);
 
     ++worldTick;
     globalTime = static_cast<float>(worldTick) * 0.5f;
     if (isRotating) rotateTime += planetTimeStep;
     if (isOrbiting) orbitTime += planetTimeStep;
 
-    const bool hasGuestInput = guestId != 0 && inputPlayerId == guestId &&
-        Protocol::isValidPlayerInput(guestInput);
     if (!isTyping) {
         const int forwardInput = keyState['w'] - keyState['s'];
         const int strafeInput = keyState['d'] - keyState['a'];
         updateMovement(shipPos, shipAngle, shipPitch, forwardInput, strafeInput, keyState['r']);
     }
-    if (hasGuestInput) updateGuestShipMovement(guestInput);
-
     if (!isTyping && isLeftButtonDown) fireMissile();
-    if (hasGuestInput) fireGuestMissile(guestInput);
+    for (auto& guest : hostGuests) {
+        const auto participant = std::find_if(participants.begin(), participants.end(), [&](const HostParticipant& entry) {
+            return entry.playerId == guest.ship.playerId;
+        });
+        if (participant == participants.end() || !participant->hasInput) continue;
+        updateGuestShipMovement(guest.ship, participant->input);
+        fireGuestMissile(guest, participant->input);
+    }
     updateGameLogic();
 
     // 한 틱은 16ms다. 남은 시간을 이월해 시뮬레이션 1초당 20회 발행한다.
@@ -2611,9 +2642,7 @@ void runHostTick(std::uint32_t inputPlayerId = 0, const Protocol::PlayerInput& g
     elapsedSnapshotMs += worldTickMs;
     if (elapsedSnapshotMs >= snapshotIntervalMs) {
         elapsedSnapshotMs -= snapshotIntervalMs;
-        if (publishSnapshot() && guestId != 0) {
-            queueHostSnapshot(guestId);
-        }
+        if (!hostGuests.empty() && publishSnapshot()) queueHostSnapshots();
     }
 }
 
@@ -2626,9 +2655,7 @@ void Timer(int value) {
             glutLeaveMainLoop();
             return;
         }
-        Protocol::PlayerInput guestInput{};
-        const auto inputPlayerId = hostingNetworkGame ? readHostPlayerInput(guestInput) : 0u;
-        runHostTick(inputPlayerId, guestInput);
+        runHostTick();
     }
     updateParticles();
     if (connection.matchStarted()) updateGuestVisuals();

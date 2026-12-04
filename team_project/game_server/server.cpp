@@ -19,7 +19,7 @@
 
 namespace {
     constexpr unsigned short kServerPort = Protocol::PORT;
-    constexpr std::size_t kMaxClients = 1;
+    constexpr std::size_t kMaxClients = 5;
     constexpr std::size_t kMaxQueuedFrames = MAX_TCP_QUEUE_FRAMES;
 
     constexpr std::uint32_t kHostPlayerId = Protocol::HOST_PLAYER_ID;
@@ -213,7 +213,7 @@ namespace {
         }
         if (server.clients.size() >= kMaxClients) {
             closesocket(client);
-            std::cerr << "[Server] Room full. Only one remote client can join." << std::endl;
+            std::cerr << "[Server] Room full. Remote client limit: " << kMaxClients << std::endl;
             return;
         }
 
@@ -403,21 +403,16 @@ bool pollHostServer(std::uint32_t nextWorldTick) {
     return pollServer(hostServer, 0, &nextWorldTick);
 }
 
-std::uint32_t joinedHostPlayerId() {
+std::vector<HostParticipant> readHostParticipants() {
+    std::vector<HostParticipant> participants;
+    participants.reserve(hostServer.clients.size());
     for (const auto& client : hostServer.clients) {
-        if (client.joinValidated && !client.sendFailed) return client.playerId;
-    }
-    return 0;
-}
-
-std::uint32_t readHostPlayerInput(Protocol::PlayerInput& input) {
-    for (const auto& client : hostServer.clients) {
-        if (client.joinValidated && client.matchStartQueued && client.hasInput && !client.sendFailed) {
-            input = client.latestInput;
-            return client.playerId;
+        if (client.joinValidated && !client.sendFailed) {
+            participants.push_back({client.playerId, client.matchStartQueued && client.hasInput,
+                client.latestInput});
         }
     }
-    return 0;
+    return participants;
 }
 
 bool hostNeedsWorldInit(std::uint32_t playerId) {
@@ -459,18 +454,17 @@ void queueHostWorldInit(std::uint32_t playerId, const std::vector<char>& body) {
     }
 }
 
-void queueHostSnapshot(std::uint32_t playerId) {
+void queueHostSnapshots() {
     for (auto& client : hostServer.clients) {
-        if (client.playerId != playerId || !client.matchStartQueued || client.sendFailed ||
+        if (!client.matchStartQueued || client.sendFailed ||
             client.sendState.sendQueue.size() >= kMaxQueuedFrames ||
             hasQueuedFrame(client, Protocol::MessageType::MATCH_START) ||
             hasQueuedFrame(client, Protocol::MessageType::WORLD_SNAPSHOT)) continue;
 
         std::vector<char> frame;
-        if (!client.snapshotSender.takeFrame(client.nextSendSequence, frame)) return;
+        if (!client.snapshotSender.takeFrame(client.nextSendSequence, frame)) continue;
         client.sendState.sendQueue.push_back(std::move(frame));
         if (++client.nextSendSequence == 0) client.nextSendSequence = 1;
-        return;
     }
 }
 
