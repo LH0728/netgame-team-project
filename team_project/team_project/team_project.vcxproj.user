@@ -6,4 +6,12 @@
     <LocalDebuggerWorkingDirectory>$(TargetDir)</LocalDebuggerWorkingDirectory>
     <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <LocalDebuggerCommandArguments>--join</LocalDebuggerCommandArguments>
+    <LocalDebuggerCommandArgumentsHistory>--host|--join|</LocalDebuggerCommandArgumentsHistory>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <LocalDebuggerCommandArguments>--join</LocalDebuggerCommandArguments>
+    <LocalDebuggerCommandArgumentsHistory>--host|--join|</LocalDebuggerCommandArgumentsHistory>
+  </PropertyGroup>
 </Project>

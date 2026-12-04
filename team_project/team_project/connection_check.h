@@ -23,6 +23,7 @@ class ConnectionCheck {
     bool matchStarted_ = false;
     std::uint32_t nextSendSequence_ = 2;
     SendState sendState_;
+    MatchHeartbeat heartbeat_;
 public:
     ConnectionCheck() = default;
     ConnectionCheck(const ConnectionCheck&) = delete;
@@ -34,9 +35,27 @@ public:
     bool matchStarted() const { return matchStarted_; }
     bool startMatch() {
         if (sessionId_ == 0 || matchStarted_ || !sendState_.sendQueue.empty()) return false;
+        heartbeat_ = {};
         matchStarted_ = true;
         return true;
     }
+    bool queueInput(bool (*takeFrame)(std::uint32_t, std::vector<char>&)) {
+        if (!matchStarted_ || sendState_.sendQueue.size() >= MAX_TCP_QUEUE_FRAMES) return false;
+        std::vector<char> frame;
+        if (!takeFrame(nextSendSequence_, frame)) return false;
+        sendState_.sendQueue.push_back(std::move(frame));
+        if (++nextSendSequence_ == 0) nextSendSequence_ = 1;
+        return true;
+    }
+
+    bool receiveHeartbeat(const DecodedFrame& frame) {
+        return matchStarted_ && heartbeat_.receive(frame, sendState_, nextSendSequence_);
+    }
+
+    bool pollHeartbeat() {
+        return !matchStarted_ || heartbeat_.poll(sendState_, nextSendSequence_);
+    }
+
     bool sendReady(std::uint32_t initializationId) {
         if (sessionId_ == 0 || initializationId != sessionId_ || nextSendSequence_ != 2) return false;
         std::vector<char> body(4), frame;
@@ -59,14 +78,18 @@ public:
         char bytes[16384];
         const int count = recv(socket_, bytes, sizeof(bytes), 0);
         if (count == SOCKET_ERROR) {
-            if (WSAGetLastError() == WSAEWOULDBLOCK) return true;
+            const int error = WSAGetLastError();
+            if (error == WSAEWOULDBLOCK) return true;
+            std::cerr << "[Client] recv failed: " << error << std::endl;
             closeConnection();
             return false;
         }
         if (count == 0) {
+            std::cerr << "[Client] Host closed the connection." << std::endl;
             closeConnection();
             return false;
         }
+        heartbeat_.lastReceived = MatchHeartbeat::Clock::now();
         receiveBuffer_.insert(receiveBuffer_.end(), bytes, bytes + count);
         if (!decodeFrames(receiveBuffer_, frames)) {
             closeConnection();
@@ -161,6 +184,7 @@ private:
         const auto deadline = Clock::now() + std::chrono::seconds(2);
         if (!transferHandshakeBytes(reinterpret_cast<unsigned char*>(request.data()),
             static_cast<int>(request.size()), true, deadline)) return false;
+        traceSentFrame(request);
 
         std::array<unsigned char,
             Protocol::HEADER_SIZE + Protocol::SESSION_JOIN_ACCEPT_BODY_SIZE> approval{};

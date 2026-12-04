@@ -1152,11 +1152,50 @@ void Motion(int x, int y) {
         }
     }
 }
+// Keep authoritative shipPos intact. The camera, hull and engines share one visual position.
+struct GuestMotion {
+    using Clock = std::chrono::steady_clock;
+    glm::vec3 from{0.0f}, target{0.0f}, shown{0.0f};
+    Clock::time_point started{};
+
+    void advance(Clock::time_point now) {
+        const float t = std::chrono::duration<float>(now - started).count() / 0.050f;
+        shown = t >= 1.0f ? target : from + (target - from) * t;
+    }
+
+    void accept(glm::vec3 point, bool initial, Clock::time_point now) {
+        if (initial) {
+            shown = from = target = point;
+            started = now;
+        } else if (point != target) {
+            advance(now);
+            from = shown;
+            target = point;
+            started = now;
+        }
+    }
+};
+static GuestMotion guestMotion;
+
+static void updateGuestVisuals() {
+    guestMotion.advance(GuestMotion::Clock::now());
+    if (isTyping || (keyState['w'] == keyState['s'] && keyState['a'] == keyState['d']))
+        return;
+
+    const auto front = glm::normalize(shipForward(shipAngle, shipPitch));
+    const auto rear = guestMotion.shown - front * 1.5f;
+    const auto side = glm::cross(front, glm::vec3(0, 1, 0)) * 0.5f;
+    const auto color = keyState['r'] ? glm::vec3(1.0f, 0.3f, 0.1f) : glm::vec3(0.2f, 0.6f, 1.0f);
+    spawnTrail(rear + side, color);
+    spawnTrail(rear - side, color);
+}
+
 void drawScene() {
     // 아래에 정의된 연결 정보와 서버 스냅샷을 읽어 화면에 반영한다.
     extern ConnectionCheck connection;
     extern std::vector<Protocol::PlayerState> snapshotPlayers;
 
+    const glm::vec3 viewShipPos = connection.matchStarted() ? guestMotion.shown : shipPos;
     glClearColor(0.02f, 0.02f, 0.05f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glUseProgram(shaderProgramID);
@@ -1168,7 +1207,7 @@ void drawScene() {
     shipDir.z = cos(glm::radians(shipAngle)) * cos(glm::radians(shipPitch));
     shipDir = glm::normalize(shipDir);
 
-    if (cameraMode == 1) { cameraPos = shipPos + glm::vec3(0, 0.5, 0) + shipDir * 2.0f; cameraTarget = cameraPos + shipDir; }
+    if (cameraMode == 1) { cameraPos = viewShipPos + glm::vec3(0, 0.5, 0) + shipDir * 2.0f; cameraTarget = cameraPos + shipDir; }
     else if (cameraMode == 2) { cameraPos = glm::vec3(0, 800, 10); cameraTarget = glm::vec3(0, 0, 0); cameraUp = glm::vec3(0, 0, -1); }
     else if (cameraMode == 4 && targetPlanetIndex != -1) {
         // 타겟 행성의 현재 위치 계산
@@ -1199,7 +1238,7 @@ void drawScene() {
 
         cameraUp = glm::vec3(0, 1, 0);
     }
-    else { cameraPos = shipPos - (shipDir * 8.0f) + glm::vec3(0, 4, 0); cameraTarget = shipPos + shipDir * 5.0f; }
+    else { cameraPos = viewShipPos - (shipDir * 8.0f) + glm::vec3(0, 4, 0); cameraTarget = viewShipPos + shipDir * 5.0f; }
 
     glm::mat4 view = glm::lookAt(cameraPos, cameraTarget, cameraUp);
     glm::mat4 proj = glm::perspective(glm::radians(45.0f), (float)width / height, 0.1f, 5000.0f);
@@ -1412,7 +1451,7 @@ void drawScene() {
     std::vector<Protocol::PlayerState> renderPlayers;
     renderPlayers.reserve(2);
     if (cameraMode != 1) {
-        renderPlayers.push_back({ localPlayerId, { shipPos.x, shipPos.y, shipPos.z }, shipAngle, shipPitch });
+        renderPlayers.push_back({ localPlayerId, { viewShipPos.x, viewShipPos.y, viewShipPos.z }, shipAngle, shipPitch });
     }
     if (isClient) {
         for (const auto& player : snapshotPlayers) {
@@ -1985,8 +2024,13 @@ bool applySnapshot(const WorldSnapshot& snapshot, std::uint32_t localPlayerId)
     }
 
     shipPos = { localPlayer->position.x, localPlayer->position.y, localPlayer->position.z };
-    shipAngle = localPlayer->yaw;
-    shipPitch = localPlayer->pitch;
+    const bool initial = !connection.matchStarted();
+    guestMotion.accept(shipPos, initial, GuestMotion::Clock::now());
+    // Initialize aim once. A delayed echo must not overwrite newer mouse input.
+    if (initial) {
+        shipAngle = localPlayer->yaw;
+        shipPitch = localPlayer->pitch;
+    }
     snapshotPlayers.swap(nextPlayers);
     planets.swap(nextPlanets);
     missiles.swap(nextMissiles); // 서버 목록에서 빠진 미사일도 함께 제거됩니다.
@@ -2303,7 +2347,8 @@ void receiveServerSnapshots()
         state.phaseStartedAt = std::chrono::steady_clock::now();
     }
     auto fail = [&]() {
-        std::cerr << u8"[클라이언트] 서버 메시지 수신 실패로 연결을 종료합니다." << std::endl;
+        std::cerr << reinterpret_cast<const char*>(u8"[클라이언트] 서버 메시지 수신 실패로 연결을 종료합니다.")
+                  << " expectedSeq=" << state.nextSequence << std::endl;
         connection.disconnect();
         state = {};
     };
@@ -2354,6 +2399,11 @@ void receiveServerSnapshots()
                 std::cout << "[Client] Match started at tick " << tick << std::endl;
                 continue;
             }
+            if (frame.header.type == Protocol::MessageType::HEARTBEAT_REQUEST ||
+                frame.header.type == Protocol::MessageType::HEARTBEAT_RESPONSE) {
+                if (!connection.receiveHeartbeat(frame)) { fail(); return; }
+                continue;
+            }
             if (frame.header.type != Protocol::MessageType::WORLD_SNAPSHOT &&
                 frame.header.type != Protocol::MessageType::COMBAT_EVENT) { fail(); return; }
             if (frame.header.type == Protocol::MessageType::WORLD_SNAPSHOT &&
@@ -2368,6 +2418,10 @@ void receiveServerSnapshots()
                     return;
                 }
             }
+        }
+        if (!connection.pollHeartbeat()) {
+            std::cerr << "[Client] Lost contact with host." << std::endl;
+            fail();
         }
     } catch (const std::bad_alloc&) {
         fail();
@@ -2402,8 +2456,12 @@ void runClientTick() {
     const auto player = captureLocalPlayerState(connection.playerId());
     clientInput.yaw = player.yaw;
     clientInput.pitch = player.pitch;
-    // 준비한 입력 본문은 전송 모듈이 가져가도록 보관하고 다음 틱으로 진행한다.
-    sendInput();
+    // 키를 뗀 틱도 전송해야 호스트가 이전 이동/발사 입력을 멈춘다.
+    if (!sendInput() || !connection.queueInput(takeClientInputFrame)) {
+        std::cerr << "[Client] Cannot queue player input. Disconnecting." << std::endl;
+        connection.disconnect();
+        return;
+    }
     ++clientTick;
 }
 
@@ -2484,6 +2542,7 @@ void Timer(int value) {
         }
     }
     updateParticles();
+    if (connection.matchStarted()) updateGuestVisuals();
     glutPostRedisplay();
     glutTimerFunc(worldTickMs, Timer, 0);
 }
@@ -2491,6 +2550,7 @@ void Timer(int value) {
 int main(int argc, char** argv)
 {
     const bool hostMode = argc == 2 && std::strcmp(argv[1], "--host") == 0;
+    initNetworkConsole(hostMode);
     const bool joinMode = argc == 3 && std::strcmp(argv[1], "--join") == 0;
     if (hostMode || joinMode) {
         if (joinMode && !connection.connectToHost(argv[2], Protocol::PORT)) return 1;
