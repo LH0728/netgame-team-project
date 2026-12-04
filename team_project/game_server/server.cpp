@@ -44,6 +44,7 @@ namespace {
         std::chrono::steady_clock::time_point connectedAt = std::chrono::steady_clock::now();
 #ifdef NETGAME_EMBEDDED_SERVER
         SnapshotSender snapshotSender;
+        std::vector<std::vector<char>> pendingAsteroidDeltas;
 #endif
     };
 
@@ -155,6 +156,12 @@ namespace {
         writeNetworkU32(startBytes, client.sessionId);
         writeNetworkU32(startBytes + 4, nextWorldTick);
         if (!enqueueFrame(client, Protocol::MessageType::MATCH_START, startBody)) return false;
+#ifdef NETGAME_EMBEDDED_SERVER
+        for (const auto& body : client.pendingAsteroidDeltas) {
+            if (!enqueueFrame(client, Protocol::MessageType::ASTEROID_STATE_DELTA, body)) return false;
+        }
+        client.pendingAsteroidDeltas.clear();
+#endif
         client.heartbeat = {};
         client.matchStartQueued = true;
         return true;
@@ -464,6 +471,20 @@ void queueHostSnapshot(std::uint32_t playerId) {
         client.sendState.sendQueue.push_back(std::move(frame));
         if (++client.nextSendSequence == 0) client.nextSendSequence = 1;
         return;
+    }
+}
+
+void queueHostAsteroidDelta(const std::vector<char>& body) {
+    for (auto& client : hostServer.clients) {
+        if (!client.initialWorldQueued || client.sendFailed) continue;
+        if (client.matchStartQueued) {
+            if (enqueueFrame(client, Protocol::MessageType::ASTEROID_STATE_DELTA, body)) continue;
+        } else if (client.pendingAsteroidDeltas.size() < kMaxQueuedFrames - 1) {
+            client.pendingAsteroidDeltas.push_back(body);
+            continue;
+        }
+        std::cerr << "[Server] Cannot queue asteroid delta. Closing session " << client.sessionId << std::endl;
+        client.sendFailed = true;
     }
 }
 

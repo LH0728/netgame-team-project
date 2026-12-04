@@ -178,6 +178,7 @@ void initAsteroidModel();
 void initStars();
 void initPlanetSettings();
 void initAsteroids();
+static void publishAsteroidDelta(const AsteroidData& asteroid);
 
 void spawnExplosion(glm::vec3 pos, glm::vec3 color, int count);
 void spawnTrail(glm::vec3 pos, glm::vec3 color);
@@ -933,6 +934,7 @@ static void resolveMissileHit(MissileData& missile, const glm::vec3& start) {
             publishMissileEvent(Protocol::CombatEventType::Destroyed, missile, Protocol::TargetKind::Asteroid,
                 asteroid.asteroidId, hitCenter, 0);
         }
+        if (hostingNetworkGame) publishAsteroidDelta(asteroid);
     }
 }
 
@@ -1927,6 +1929,29 @@ bool encodeSnapshotBody(const WorldSnapshot& snapshot, std::vector<char>& body) 
 }
 
 // 수신 모듈은 조각을 전부 조립하고 해석한 뒤 게임 스레드에서 호출합니다.
+static bool appendAsteroidState(std::vector<char>& bytes, const AsteroidData& asteroid) {
+    constexpr float asteroidTimeUnitsPerSecond = 0.5f / worldTickSeconds;
+    const glm::vec3 position = asteroid.position + asteroid.velocity * globalTime;
+    const glm::vec3 velocity = asteroid.velocity * asteroidTimeUnitsPerSecond;
+    appendSnapshotU32(bytes, asteroid.asteroidId);
+    if (!appendSnapshotFloats(bytes, {
+        position.x, position.y, position.z, velocity.x, velocity.y, velocity.z,
+        asteroid.size, asteroid.initialSize, asteroid.rotationSpeed * globalTime + asteroid.rotationOffset,
+        asteroid.rotationSpeed * asteroidTimeUnitsPerSecond,
+        asteroid.rotationAxis.x, asteroid.rotationAxis.y, asteroid.rotationAxis.z
+    })) return false;
+    appendSnapshotU32(bytes, static_cast<std::uint32_t>(asteroid.health));
+    return true;
+}
+
+static void publishAsteroidDelta(const AsteroidData& asteroid) {
+    std::vector<char> body;
+    body.reserve(Protocol::ASTEROID_DELTA_HEADER_SIZE + Protocol::ASTEROID_STATE_SIZE);
+    appendSnapshotU32(body, static_cast<std::uint32_t>(worldTick));
+    appendSnapshotU32(body, 1);
+    if (appendAsteroidState(body, asteroid)) queueHostAsteroidDelta(body);
+}
+
 static bool encodeWorldInitBody(const WorldSnapshot& snapshot, std::vector<char>& body) {
     // 이미 검증한 스냅샷의 공통 필드와 레코드를 초기 월드의 순서로 배치한다.
     std::vector<char> snapshotBody;
@@ -1952,19 +1977,9 @@ static bool encodeWorldInitBody(const WorldSnapshot& snapshot, std::vector<char>
     bytes.insert(bytes.end(), players, projectiles);
     bytes.insert(bytes.end(), planetRecords, snapshotBody.cend());
 
-    constexpr float asteroidTimeUnitsPerSecond = 0.5f / worldTickSeconds;
     for (const auto& asteroid : asteroids) {
-        if (asteroid.asteroidId == 0 || asteroid.health <= 0) return false;
-        const glm::vec3 position = asteroid.position + asteroid.velocity * globalTime;
-        const glm::vec3 velocity = asteroid.velocity * asteroidTimeUnitsPerSecond;
-        appendSnapshotU32(bytes, asteroid.asteroidId);
-        if (!appendSnapshotFloats(bytes, {
-            position.x, position.y, position.z, velocity.x, velocity.y, velocity.z,
-            asteroid.size, asteroid.initialSize, asteroid.rotationSpeed * globalTime,
-            asteroid.rotationSpeed * asteroidTimeUnitsPerSecond,
-            asteroid.rotationAxis.x, asteroid.rotationAxis.y, asteroid.rotationAxis.z
-        })) return false;
-        appendSnapshotU32(bytes, static_cast<std::uint32_t>(asteroid.health));
+        if (asteroid.asteroidId == 0 || asteroid.health <= 0 ||
+            !appendAsteroidState(bytes, asteroid)) return false;
     }
     bytes.insert(bytes.end(), projectiles, planetRecords);
     body.swap(bytes);
@@ -2458,6 +2473,10 @@ void receiveServerSnapshots()
             if (frame.header.type == Protocol::MessageType::HEARTBEAT_REQUEST ||
                 frame.header.type == Protocol::MessageType::HEARTBEAT_RESPONSE) {
                 if (!connection.receiveHeartbeat(frame)) { fail(); return; }
+                continue;
+            }
+            if (frame.header.type == Protocol::MessageType::ASTEROID_STATE_DELTA) {
+                if (!applyAsteroidDelta(frame.body)) { fail(); return; }
                 continue;
             }
             if (frame.header.type != Protocol::MessageType::WORLD_SNAPSHOT &&
