@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <gl/glew.h>
@@ -1155,35 +1156,32 @@ void Motion(int x, int y) {
 // Keep authoritative shipPos intact. The camera, hull and engines share one visual position.
 struct GuestMotion {
     using Clock = std::chrono::steady_clock;
-    glm::vec3 from{0.0f}, target{0.0f}, shown{0.0f};
+    glm::vec3 from{0.0f}, target{0.0f};
     Clock::time_point started{};
+    float duration = 0.080f;
 
-    void advance(Clock::time_point now) {
-        const float t = std::chrono::duration<float>(now - started).count() / 0.050f;
-        shown = t >= 1.0f ? target : from + (target - from) * t;
+    glm::vec3 positionAt(Clock::time_point now) const {
+        const float elapsed = std::chrono::duration<float>(now - started).count();
+        return glm::mix(from, target, glm::clamp(elapsed / duration, 0.0f, 1.0f));
     }
 
-    void accept(glm::vec3 point, bool initial, Clock::time_point now) {
-        if (initial) {
-            shown = from = target = point;
-            started = now;
-        } else if (point != target) {
-            advance(now);
-            from = shown;
-            target = point;
-            started = now;
-        }
+    void accept(glm::vec3 point, bool initial, Clock::time_point now, float seconds) {
+        from = initial ? point : positionAt(now);
+        target = point;
+        started = now;
+        duration = seconds;
     }
 };
 static GuestMotion guestMotion;
+static std::unordered_map<std::uint32_t, GuestMotion> guestMissileMotion;
+static std::unordered_map<std::uint32_t, GuestMotion> remoteShipMotion;
 
 static void updateGuestVisuals() {
-    guestMotion.advance(GuestMotion::Clock::now());
     if (isTyping || (keyState['w'] == keyState['s'] && keyState['a'] == keyState['d']))
         return;
 
     const auto front = glm::normalize(shipForward(shipAngle, shipPitch));
-    const auto rear = guestMotion.shown - front * 1.5f;
+    const auto rear = guestMotion.positionAt(GuestMotion::Clock::now()) - front * 1.5f;
     const auto side = glm::cross(front, glm::vec3(0, 1, 0)) * 0.5f;
     const auto color = keyState['r'] ? glm::vec3(1.0f, 0.3f, 0.1f) : glm::vec3(0.2f, 0.6f, 1.0f);
     spawnTrail(rear + side, color);
@@ -1195,7 +1193,9 @@ void drawScene() {
     extern ConnectionCheck connection;
     extern std::vector<Protocol::PlayerState> snapshotPlayers;
 
-    const glm::vec3 viewShipPos = connection.matchStarted() ? guestMotion.shown : shipPos;
+    const auto renderTime = GuestMotion::Clock::now();
+    const bool interpolate = connection.matchStarted();
+    const glm::vec3 viewShipPos = interpolate ? guestMotion.positionAt(renderTime) : shipPos;
     glClearColor(0.02f, 0.02f, 0.05f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glUseProgram(shaderProgramID);
@@ -1413,7 +1413,12 @@ void drawScene() {
         // glm::lookAt은 '카메라'가 보는 행렬이므로, 이를 '뒤집으면(inverse)' 물체가 그 방향을 보는 행렬이 됩니다.
         // 위치(m.position)에서 -> 목표지점(m.position + dir)을 바라보게 만듦
         // 등(Up)은 항상 (0,1,0) 하늘을 향하게 해서 기우뚱하지 않게 함
-        glm::mat4 missileModel = glm::inverse(glm::lookAt(m.position, m.position + dir, glm::vec3(0.0f, 1.0f, 0.0f)));
+        glm::vec3 position = m.position;
+        if (interpolate) {
+            const auto motion = guestMissileMotion.find(m.projectileId);
+            if (motion != guestMissileMotion.end()) position = motion->second.positionAt(renderTime);
+        }
+        glm::mat4 missileModel = glm::inverse(glm::lookAt(position, position + dir, glm::vec3(0.0f, 1.0f, 0.0f)));
 
         // 3. 모델 방향 보정 (필요한 경우)
         // 미사일 모델이 원래 -Z(앞)가 아니라 +Z(뒤)를 보고 만들어졌다면 거꾸로 날아갑니다.
@@ -1457,7 +1462,13 @@ void drawScene() {
         for (const auto& player : snapshotPlayers) {
             // 내 기체는 위에서 처리하므로 중복 표시하지 않는다.
             if (player.playerId != 0 && player.playerId != localPlayerId) {
-                renderPlayers.push_back(player);
+                auto displayed = player;
+                const auto motion = remoteShipMotion.find(player.playerId);
+                if (interpolate && motion != remoteShipMotion.end()) {
+                    const auto position = motion->second.positionAt(renderTime);
+                    displayed.position = { position.x, position.y, position.z };
+                }
+                renderPlayers.push_back(displayed);
             }
         }
     } else if (hostingNetworkGame && hostGuestShip.playerId != 0) {
@@ -2025,7 +2036,44 @@ bool applySnapshot(const WorldSnapshot& snapshot, std::uint32_t localPlayerId)
 
     shipPos = { localPlayer->position.x, localPlayer->position.y, localPlayer->position.z };
     const bool initial = !connection.matchStarted();
-    guestMotion.accept(shipPos, initial, GuestMotion::Clock::now());
+    const auto now = GuestMotion::Clock::now();
+    static GuestMotion::Clock::time_point lastSnapshotAt;
+    static float arrivalInterval = 0.050f;
+    if (initial) {
+        arrivalInterval = 0.050f;
+    } else {
+        const float elapsed = std::chrono::duration<float>(now - lastSnapshotAt).count();
+        // Ignore the short gap between snapshots applied in the same callback.
+        if (elapsed >= worldTickSeconds) {
+            arrivalInterval = 0.75f * arrivalInterval + 0.25f * std::min(elapsed, 0.100f);
+        }
+    }
+    lastSnapshotAt = now;
+    // Allow four host ticks plus one client tick of polling jitter.
+    const float duration = std::max(5 * worldTickSeconds, arrivalInterval + worldTickSeconds);
+    guestMotion.accept(shipPos, initial, now, duration);
+
+    decltype(guestMissileMotion) nextMissileMotion;
+    nextMissileMotion.reserve(nextMissiles.size());
+    for (const auto& missile : nextMissiles) {
+        const auto old = guestMissileMotion.find(missile.projectileId);
+        const bool spawned = initial || old == guestMissileMotion.end();
+        auto motion = spawned ? GuestMotion{} : old->second;
+        motion.accept(missile.position, spawned, now, duration);
+        nextMissileMotion.emplace(missile.projectileId, motion);
+    }
+    guestMissileMotion.swap(nextMissileMotion);
+
+    decltype(remoteShipMotion) nextRemoteMotion;
+    for (const auto& player : nextPlayers) {
+        if (player.playerId == localPlayerId) continue;
+        const auto old = remoteShipMotion.find(player.playerId);
+        const bool joined = initial || old == remoteShipMotion.end();
+        auto motion = joined ? GuestMotion{} : old->second;
+        motion.accept({ player.position.x, player.position.y, player.position.z }, joined, now, duration);
+        nextRemoteMotion.emplace(player.playerId, motion);
+    }
+    remoteShipMotion.swap(nextRemoteMotion);
     // Initialize aim once. A delayed echo must not overwrite newer mouse input.
     if (initial) {
         shipAngle = localPlayer->yaw;
