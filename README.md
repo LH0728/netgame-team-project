@@ -21,47 +21,49 @@ OpenGL 의존성은 `team_project/external/`에 포함되어 있습니다. GLEW 
 
 2. Visual Studio에서 `team_project/team_project.sln`을 엽니다.
 3. 구성을 **Debug**, 플랫폼을 **x64**로 선택합니다.
-4. 솔루션을 빌드한 뒤 **F5**로 실행합니다.
+4. 솔루션을 빌드한 뒤 아래 실행 명령을 사용합니다.
 
 실제 실행 소스는 `team_project/team_project/team_ple.cpp`입니다. 빌드하면 `team_project/bin/x64/Debug/`에 실행 파일, 필요한 DLL, 텍스처와 GLSL 파일을 모읍니다. Visual Studio에서도 이 출력 폴더를 작업 폴더로 사용합니다.
 
-## TCP 서버 초기 실행
+## 단독 플레이와 LAN 협동 실행
 
-솔루션의 `game_server`는 게임과 별도로 실행하는 콘솔 서버입니다. Visual Studio에서
-`game_server`를 시작 프로젝트로 설정하고 **Debug / x64**로 실행하거나,
-빌드 후 `team_project/bin/x64/Debug/game_server.exe`를 직접 실행합니다.
+솔루션을 빌드한 뒤 터미널에서 `team_project/bin/x64/Debug/`로 이동합니다.
+Release로 빌드했다면 `team_project/bin/x64/Release/`에서 같은 명령을 사용합니다.
 
-- 소스: `team_project/game_server/server.cpp`
-- 초기화 순서: `WSAStartup(2.2)` → `socket` → `bind` → `listen`
-- 주소: 모든 로컬 IPv4 인터페이스(`INADDR_ANY`), TCP 포트 **50000**
-- 같은 PC의 접속 주소는 `127.0.0.1:50000`, 다른 PC에서는 서버 PC의 LAN IPv4 주소를 사용합니다. 외부 접속에는 방화벽의 해당 포트 허용이 필요합니다.
-- Enter를 누르면 소켓을 닫고 `WSACleanup`으로 종료합니다. 실패 시 오류 코드를 출력하고 자원을 정리합니다.
+```powershell
+# 단독 플레이
+.	eam_project.exe
+# 호스트 PC
+.	eam_project.exe --host
+# 참가 PC. 주소는 호스트 PC의 LAN IPv4로 바꿉니다.
+.	eam_project.exe --join 192.168.0.10
+```
 
-임시 연결 확인 코드도 포함되어 있습니다. 서버를 먼저 켜고 게임을 실행하면
-클라이언트 콘솔에 `[Client] Connected to 127.0.0.1:50000`, 서버 콘솔에
-`[Server] Client connected`와 현재 연결 수가 표시됩니다. 연결 종료도 서버에 표시됩니다.
-서버가 없으면 오류를 출력하고 오프라인으로 게임을 실행합니다(접속 대기 최대 2초).
-다른 PC의 서버를 사용하려면 `team_ple.cpp`의 `connection.connectTo`에 있는
-`127.0.0.1`을 서버의 LAN IPv4 주소로 바꿉니다. 자동 재접속이나 실시간 연결 상태 UI는 없습니다.
+같은 PC에서 확인할 때 참가 주소는 `127.0.0.1`입니다. 호스트 게임이 TCP 50000 포트를
+직접 열므로 `--host`로 실행하기 전에 별도 `game_server.exe`를 종료합니다. 다른 PC에서
+접속할 때는 호스트의 방화벽이 해당 포트를 허용해야 합니다. Visual Studio 없이
+Release 실행 파일을 실행하는 PC에는 Visual C++ x64 런타임이 필요합니다.
 
-서버는 `select`로 원격 참가자 1명을 관리합니다(호스트 포함 2인).
-참가 요청과 승인에는 공용 `Protocol.h`, `encodeFrame()`, `decodeFrames()`를 사용합니다.
-참가자는 접속마다 2부터 증가하는 플레이어 ID와 새 세션 ID를 받습니다.
-`SOMAXCONN`은 접속 요청 대기열 설정이며 게임 참가 인원수가 아닙니다.
-별도 서버의 현재 연동 범위는 참가 요청 검증과 승인까지입니다. 클라이언트는 14바이트 입력 본문을
-준비하고, 수신된 `WORLD_SNAPSHOT`과 `COMBAT_EVENT`를 반영하는 코드가 있습니다.
-`applyEvent()`는 공용 `Protocol.h`의 39바이트 본문을 해석한 뒤 피격·파괴·태양 폭발 효과를
-재생하며, 세션별 이벤트 ID로 중복을 방지합니다. 체력·파괴 상태·클리어는 이벤트로 변경하지 않습니다.
-입력의 실제 전송과 월드 초기화·스냅샷 송신 연결은 후속 작업입니다.
-참가 승인 후 게임 메시지를 보내면 서버의 미구현 처리로 연결을 종료합니다.
+방은 호스트 1명과 참가자 1명으로 구성됩니다. 참가자가 초기 월드를 적용하고 시작
+승인을 받으면 게임이 키 입력을 호스트로 전송합니다. 호스트가 한 월드에서 이동·발사와
+충돌을 계산하고 스냅샷과 전투 이벤트를 보냅니다. 참가자는 스냅샷으로 기체, 미사일,
+행성 체력과 클리어 상태를 갱신하고 이벤트로 피격·파괴·태양 폭발 효과를 재생합니다.
 
-## 호스트 전투 이벤트 확인
+`game_server.exe`는 콘솔에서 TCP 접속과 초기 참가 승인을 확인하는 별도 실행 파일입니다.
+게임 간 동기화를 확인할 때는 게임 실행 파일의 `--host` 모드를 사용합니다.
 
-게임 실행 파일이 있는 폴더에서 `team_project.exe --host`로 호스트를 실행합니다. 이 모드에서는
-게임이 직접 TCP 포트 50000을 열므로 별도 `game_server.exe`는 종료한 상태에서 실행합니다.
-참가 PC에서 `team_project.exe --join <호스트 IPv4>`로 접속합니다. 로컬 시험 주소는 `127.0.0.1`입니다.
-호스트의 명중·파괴·태양 최종 폭발을 `COMBAT_EVENT`로 보내며, 참가자는 기존 `applyEvent()`로 효과를 재생합니다.
-이 단계에서 양쪽 화면은 각자의 초기 월드 상태를 사용합니다.
+## 호스트 회귀 테스트
+
+저장소 루트에서 Visual Studio 개발자 PowerShell을 사용합니다.
+
+```powershell
+msbuild tests/game_logic_smoke.vcxproj /t:Test /p:Configuration=Debug /p:Platform=x64
+```
+
+충돌, 동시 명중, 마지막 행성 파괴 후 클리어, 호스트 검색창 입력을 검사합니다.
+TCP 테스트는 Debug x64 게임을 `--host`로 실행하고 조작을 멈춘 뒤, 다른 터미널의
+저장소 루트에서 `python tests/host_tick_smoke.py`를 실행합니다. 테스트 참가자가 입장해
+이동·발사·키 해제 후 정지 결과를 스냅샷에서 확인합니다.
 
 ## 3인 협업 방법
 
