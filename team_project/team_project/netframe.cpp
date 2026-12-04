@@ -234,3 +234,49 @@ bool checkTimeout(
 
     return elapsed >= timeout;
 }
+namespace {
+    constexpr auto receiveLimit = std::chrono::milliseconds(Protocol::RECEIVE_TIMEOUT_MS);
+
+    bool queueHeartbeat(SendState& send, std::uint32_t& sequence,
+        Protocol::MessageType type, std::uint32_t id)
+    {
+        if (send.sendQueue.size() >= MAX_TCP_QUEUE_FRAMES) return false;
+        const std::uint32_t wireId = htonl(id);
+        std::vector<char> body(Protocol::HEARTBEAT_BODY_SIZE), frame;
+        std::memcpy(body.data(), &wireId, sizeof(wireId));
+        if (!encodeFrame(type, sequence, body, frame)) return false;
+        send.sendQueue.push_back(std::move(frame));
+        if (++sequence == 0) sequence = 1;
+        return true;
+    }
+}
+
+bool MatchHeartbeat::poll(SendState& send, std::uint32_t& nextSequence)
+{
+    if (checkTimeout(lastReceived, receiveLimit)) return false;
+    if (pendingId != 0) return !checkTimeout(requestedAt, receiveLimit);
+    // 일반 메시지가 계속 들어오면 확인 요청을 보낼 필요가 없다.
+    if (!checkTimeout(lastReceived, receiveLimit / 2)) return true;
+
+    const auto id = nextSequence;
+    if (!queueHeartbeat(send, nextSequence, Protocol::MessageType::HEARTBEAT_REQUEST, id))
+        return false;
+    pendingId = id;
+    requestedAt = Clock::now();
+    return true;
+}
+
+bool MatchHeartbeat::receive(const DecodedFrame& frame, SendState& send, std::uint32_t& nextSequence)
+{
+    if (frame.body.size() != Protocol::HEARTBEAT_BODY_SIZE) return false;
+    std::uint32_t id;
+    std::memcpy(&id, frame.body.data(), sizeof(id));
+    id = ntohl(id);
+    if (id == 0) return false;
+    if (frame.header.type == Protocol::MessageType::HEARTBEAT_REQUEST)
+        return queueHeartbeat(send, nextSequence, Protocol::MessageType::HEARTBEAT_RESPONSE, id);
+    if (frame.header.type != Protocol::MessageType::HEARTBEAT_RESPONSE ||
+        id != pendingId || checkTimeout(requestedAt, receiveLimit)) return false;
+    pendingId = 0;
+    return true;
+}

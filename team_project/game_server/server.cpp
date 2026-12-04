@@ -20,7 +20,7 @@
 namespace {
     constexpr unsigned short kServerPort = Protocol::PORT;
     constexpr std::size_t kMaxClients = 1;
-    constexpr std::size_t kMaxQueuedFrames = 256;
+    constexpr std::size_t kMaxQueuedFrames = MAX_TCP_QUEUE_FRAMES;
 
     constexpr std::uint32_t kHostPlayerId = Protocol::HOST_PLAYER_ID;
     constexpr std::chrono::seconds kJoinRequestTimeout{ 5 };
@@ -31,9 +31,10 @@ namespace {
         std::uint32_t sessionId;
         std::vector<char> receiveBuffer;
         SendState sendState;
+        MatchHeartbeat heartbeat;
         std::uint32_t nextSendSequence = 1;
         std::uint32_t nextEventId = 1;
-        std::uint32_t nextInputSequence = 3; // JOIN 요청은 1, CLIENT_READY는 2를 사용한다.
+        std::uint32_t nextReceiveSequence = 3; // JOIN 요청은 1, CLIENT_READY는 2를 사용한다.
         Protocol::PlayerInput latestInput{};
         bool hasInput = false;
         bool joinValidated = false;
@@ -154,6 +155,7 @@ namespace {
         writeNetworkU32(startBytes, client.sessionId);
         writeNetworkU32(startBytes + 4, nextWorldTick);
         if (!enqueueFrame(client, Protocol::MessageType::MATCH_START, startBody)) return false;
+        client.heartbeat = {};
         client.matchStartQueued = true;
         return true;
     }
@@ -166,8 +168,15 @@ namespace {
         if (client.receiveBuffer.size() >= inputFrameSize) return false;
 
         for (const auto& frame : frames) {
+            if (frame.header.sequence != client.nextReceiveSequence) return false;
+            if (++client.nextReceiveSequence == 0) client.nextReceiveSequence = 1;
+            if (frame.header.type == Protocol::MessageType::HEARTBEAT_REQUEST ||
+                frame.header.type == Protocol::MessageType::HEARTBEAT_RESPONSE) {
+                if (!client.heartbeat.receive(frame, client.sendState, client.nextSendSequence))
+                    return false;
+                continue;
+            }
             if (frame.header.type != Protocol::MessageType::PLAYER_INPUT ||
-                frame.header.sequence != client.nextInputSequence ||
                 frame.body.size() != Protocol::PLAYER_INPUT_BODY_SIZE) return false;
 
             const char* body = frame.body.data();
@@ -178,7 +187,6 @@ namespace {
             if (!Protocol::isValidPlayerInput(input)) return false;
 
             // 헤더 순번은 모든 프레임에서 전진하고, 기체에는 가장 최근 입력만 반영한다.
-            if (++client.nextInputSequence == 0) client.nextInputSequence = 1;
             const auto tickDifference = input.clientTick - client.latestInput.clientTick;
             if (!client.hasInput || (tickDifference != 0 && tickDifference < 0x80000000u)) {
                 client.latestInput = input;
@@ -310,6 +318,7 @@ namespace {
                 keepConnection = networkLoop(client.socket, true, false,
                     client.receiveBuffer, client.sendState, frames);
                 if (keepConnection && (!frames.empty() || client.receiveBuffer.size() > bufferedBefore)) {
+                    client.heartbeat.lastReceived = MatchHeartbeat::Clock::now();
                     if (!client.joinValidated) {
                         keepConnection = consumeJoinRequest(client, frames);
                     }
@@ -322,6 +331,11 @@ namespace {
                         }
                     }
                 }
+            }
+            if (keepConnection && client.matchStartQueued &&
+                !client.heartbeat.poll(client.sendState, client.nextSendSequence)) {
+                std::cerr << "[Server] Lost contact with player " << client.playerId << std::endl;
+                keepConnection = false;
             }
             if (keepConnection && FD_ISSET(client.socket, &writable))
                 keepConnection = flushSendQueue(client.socket, client.sendState);

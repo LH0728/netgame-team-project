@@ -2354,6 +2354,11 @@ void receiveServerSnapshots()
                 std::cout << "[Client] Match started at tick " << tick << std::endl;
                 continue;
             }
+            if (frame.header.type == Protocol::MessageType::HEARTBEAT_REQUEST ||
+                frame.header.type == Protocol::MessageType::HEARTBEAT_RESPONSE) {
+                if (!connection.receiveHeartbeat(frame)) { fail(); return; }
+                continue;
+            }
             if (frame.header.type != Protocol::MessageType::WORLD_SNAPSHOT &&
                 frame.header.type != Protocol::MessageType::COMBAT_EVENT) { fail(); return; }
             if (frame.header.type == Protocol::MessageType::WORLD_SNAPSHOT &&
@@ -2368,6 +2373,10 @@ void receiveServerSnapshots()
                     return;
                 }
             }
+        }
+        if (!connection.pollHeartbeat()) {
+            std::cerr << "[Client] Lost contact with host." << std::endl;
+            fail();
         }
     } catch (const std::bad_alloc&) {
         fail();
@@ -2402,8 +2411,12 @@ void runClientTick() {
     const auto player = captureLocalPlayerState(connection.playerId());
     clientInput.yaw = player.yaw;
     clientInput.pitch = player.pitch;
-    // 준비한 입력 본문은 전송 모듈이 가져가도록 보관하고 다음 틱으로 진행한다.
-    sendInput();
+    // 키를 뗀 틱도 전송해야 호스트가 이전 이동/발사 입력을 멈춘다.
+    if (!sendInput() || !connection.queueInput(takeClientInputFrame)) {
+        std::cerr << "[Client] Cannot queue player input. Disconnecting." << std::endl;
+        connection.disconnect();
+        return;
+    }
     ++clientTick;
 }
 

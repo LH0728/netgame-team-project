@@ -41,3 +41,16 @@ bool networkLoop(
 bool checkTimeout(
     std::chrono::steady_clock::time_point startedAt,
     std::chrono::milliseconds timeout);
+
+// 경기 시작 후 연결마다 따로 관리한다.
+struct MatchHeartbeat {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point lastReceived = Clock::now();
+    Clock::time_point requestedAt{};
+    std::uint32_t pendingId = 0;
+
+    bool poll(SendState& send, std::uint32_t& nextSequence);
+    bool receive(const DecodedFrame& frame, SendState& send, std::uint32_t& nextSequence);
+};
+
+constexpr std::size_t MAX_TCP_QUEUE_FRAMES = 256;
