@@ -712,6 +712,14 @@ static bool canFireMissile(const MissileLauncher& launcher) {
         (!launcher.hasFired || worldTick - launcher.lastFireTick >= missileFireDelayTicks);
 }
 
+static glm::vec3 chaseCameraOffset(const glm::vec3& shipDir) {
+    return -shipDir * 8.0f + glm::vec3(0, 4, 0);
+}
+
+static glm::vec3 chaseCameraTargetOffset(const glm::vec3& shipDir) {
+    return shipDir * 5.0f;
+}
+
 void fireMissile() {
     if (!canFireMissile(hostMissileLauncher)) return;
 
@@ -721,7 +729,7 @@ void fireMissile() {
 
     if (cameraMode == 1) { cameraPos = shipPos + glm::vec3(0, 0.5, 0) + shipDir * 2.0f; cameraTarget = cameraPos + shipDir; }
     else if (cameraMode == 2) { cameraPos = glm::vec3(0, 100, 10); cameraTarget = glm::vec3(0, 0, 0); cameraUp = glm::vec3(0, 0, -1); }
-    else { cameraPos = shipPos - (shipDir * 8.0f) + glm::vec3(0, 4, 0); cameraTarget = shipPos + shipDir * 5.0f; }
+    else { cameraPos = shipPos + chaseCameraOffset(shipDir); cameraTarget = shipPos + chaseCameraTargetOffset(shipDir); }
 
     glm::mat4 view = glm::lookAt(cameraPos, cameraTarget, cameraUp);
     glm::mat4 proj = glm::perspective(glm::radians(45.0f), (float)width / height, 0.1f, 5000.0f);
@@ -1238,7 +1246,7 @@ void drawScene() {
 
         cameraUp = glm::vec3(0, 1, 0);
     }
-    else { cameraPos = viewShipPos - (shipDir * 8.0f) + glm::vec3(0, 4, 0); cameraTarget = viewShipPos + shipDir * 5.0f; }
+    else { cameraPos = viewShipPos + chaseCameraOffset(shipDir); cameraTarget = viewShipPos + chaseCameraTargetOffset(shipDir); }
 
     glm::mat4 view = glm::lookAt(cameraPos, cameraTarget, cameraUp);
     glm::mat4 proj = glm::perspective(glm::radians(45.0f), (float)width / height, 0.1f, 5000.0f);
@@ -2499,7 +2507,10 @@ void runClientTick() {
         if (keyState['a']) clientInput.buttons |= static_cast<std::uint16_t>(Protocol::InputBits::Left);
         if (keyState['d']) clientInput.buttons |= static_cast<std::uint16_t>(Protocol::InputBits::Right);
         if (keyState['r']) clientInput.buttons |= static_cast<std::uint16_t>(Protocol::InputBits::Boost);
-        if (isLeftButtonDown) clientInput.buttons |= static_cast<std::uint16_t>(Protocol::InputBits::Fire);
+        if (isLeftButtonDown) {
+            clientInput.buttons |= static_cast<std::uint16_t>(Protocol::InputBits::Fire);
+            if (cameraMode == 3) clientInput.buttons |= static_cast<std::uint16_t>(Protocol::InputBits::ChaseAim);
+        }
     }
     const auto player = captureLocalPlayerState(connection.playerId());
     clientInput.yaw = player.yaw;
@@ -2530,7 +2541,15 @@ static void updateGuestShipMovement(const Protocol::PlayerInput& input) {
 static void fireGuestMissile(const Protocol::PlayerInput& input) {
     if ((input.buttons & static_cast<std::uint16_t>(Protocol::InputBits::Fire)) == 0) return;
     const glm::vec3 position{ hostGuestShip.position.x, hostGuestShip.position.y, hostGuestShip.position.z };
-    spawnMissile(guestMissileLauncher, position, shipForward(input.yaw, input.pitch));
+    const auto shipDir = shipForward(input.yaw, input.pitch);
+    glm::vec3 aimDirection = shipDir;
+    if ((input.buttons & static_cast<std::uint16_t>(Protocol::InputBits::ChaseAim)) != 0) {
+        // Aim from the ship towards the distant point under the chase-camera crosshair.
+        const auto cameraOffset = chaseCameraOffset(shipDir);
+        const auto ray = glm::normalize(chaseCameraTargetOffset(shipDir) - cameraOffset);
+        aimDirection = cameraOffset + ray * 5000.0f;
+    }
+    spawnMissile(guestMissileLauncher, position, aimDirection);
 }
 
 // 입력의 플레이어 ID는 전송 모듈이 소켓의 승인된 세션에서 확인해 넘긴다.

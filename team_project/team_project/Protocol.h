@@ -236,9 +236,10 @@ namespace Protocol
     enum class InputBits : std::uint16_t {
         Forward = 1u << 0, Backward = 1u << 1,
         Left = 1u << 2, Right = 1u << 3,
-        Boost = 1u << 4, Fire = 1u << 5
+        Boost = 1u << 4, Fire = 1u << 5,
+        ChaseAim = 1u << 6
     };
-    constexpr std::uint16_t INPUT_MASK = 0x003f;
+    constexpr std::uint16_t INPUT_MASK = 0x007f;
     struct PlayerInput { // 클라이언트 -> 서버
         std::uint32_t clientTick;
         std::uint16_t buttons; // InputBits OR 조합, 누르고 있는 상태
@@ -255,7 +256,7 @@ namespace Protocol
     }
     // 플레이어는 소켓의 세션으로 식별한다. 입력은 다음 서버 틱부터 적용한다.
     // 이동/가속은 PlayerState와 같은 방향 기준. Fire는 서버 발사 간격을 적용한다.
-    // 카메라 모드와 무관하게 yaw/pitch는 실제 기체/발사 방향이다.
+    // yaw/pitch는 기체 방향이다. ChaseAim은 추적 카메라의 중앙 조준에 사용한다.
 
     // WORLD_SNAPSHOT: 서버 -> 클라이언트. 아래 헤더 뒤에
     // PlayerState[playerCount], ProjectileState[projectileCount], PlanetState[planetCount].
